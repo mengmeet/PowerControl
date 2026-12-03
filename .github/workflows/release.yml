@@ -74,8 +74,8 @@ jobs:
       - name: build plugin
         run: |
           npm i -g pnpm
-          pnpm install --no-frozen-lockfile
-          pnpm update
+          pnpm install --frozen-lockfile
+          node --test tests/test_qam_init.mjs
           pnpm run build
           rm -f dist/*.js.map
           tar -czvf PowerControl.tar.gz --transform 's,^,PowerControl/,' dist backend py_modules bin *.py *.json *.md *.js LICENSE

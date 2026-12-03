@@ -13,21 +13,36 @@ export class QAMPatch {
   public static perfStore: any;
   public static async init() {
     try {
-      var perfStoreClass;
-      var count = 0;
-      while (!this.perfStore) {
+      const maxAttempts = 10;
+      const retryDelayMs = 100;
+      let perfStoreClass: any;
+      let perfStore: any;
+
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
         perfStoreClass = findModuleChild((m: any) => {
-          if (typeof m !== "object") return undefined;
-          for (let prop in m) {
-            if (m[prop]?.prototype?.SetFPSLimit) return m[prop];
+          if (!m || typeof m !== "object") return undefined;
+          for (const prop in m) {
+            if (
+              typeof m[prop]?.prototype?.SetFPSLimit === "function" &&
+              typeof m[prop]?.Get === "function"
+            ) {
+              return m[prop];
+            }
           }
         });
-        this.perfStore = perfStoreClass?.Get();
-        count++;
-        if (count >= 10) {
-          console.error("获取perfStore失败, 结束修补");
+        perfStore = perfStoreClass?.Get();
+        if (perfStore) break;
+        if (attempt + 1 < maxAttempts) {
+          await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
         }
       }
+
+      if (!perfStore) {
+        console.warn("Steam performance store unavailable; skipping QAM patches");
+        return;
+      }
+
+      this.perfStore = perfStore;
       this.TDP_Patch = new TDPPatch();
       this.TDP_Patch.init(perfStoreClass);
       this.GPUPerformance_Patch = new GPUPerformancePatch();
@@ -58,19 +73,19 @@ export class QAMPatch {
   }
 
   public static setTDP(tdp: number) {
-    this.TDP_Patch.setTDP(tdp);
+    this.TDP_Patch?.setTDP(tdp);
   }
 
   public static setTDPEanble(isEnable: boolean) {
-    this.TDP_Patch.setTDPEanble(isEnable);
+    this.TDP_Patch?.setTDPEanble(isEnable);
   }
 
   public static setTDPRange(min?: number, max?: number) {
-    this.TDP_Patch.setTDPRange(min, max);
+    this.TDP_Patch?.setTDPRange(min, max);
   }
 
   public static togglePreferAppProfile(isEnable: boolean) {
-    this.TDP_Patch.togglePreferAppProfile(isEnable);
+    this.TDP_Patch?.togglePreferAppProfile(isEnable);
   }
 }
 
