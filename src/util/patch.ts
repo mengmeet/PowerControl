@@ -1,8 +1,9 @@
 import { findModuleChild, afterPatch } from "@decky/ui";
 import { Backend } from "./backend";
-import { setCpuTDP, setCpuTDPUnlimited, setGpuFreq } from "./backend";
-import { GPUMODE, GPUPerformanceLevel, Patch } from "./enum";
+import { setGpuFreq } from "./backend";
+import { APPLYTYPE, GPUMODE, GPUPerformanceLevel, Patch } from "./enum";
 import { Settings } from "./settings";
+import { RunningApps } from "./pluginMain";
 import { BatteryStateChange, SteamUtils } from ".";
 import { localizationManager, localizeStrEnum } from "../i18n";
 
@@ -80,6 +81,10 @@ export class QAMPatch {
     this.TDP_Patch?.setTDPEanble(isEnable);
   }
 
+  public static syncTDP(tdp: number | undefined, enabled: boolean) {
+    this.TDP_Patch?.syncTDP(tdp, enabled);
+  }
+
   public static setTDPRange(min?: number, max?: number) {
     this.TDP_Patch?.setTDPRange(min, max);
   }
@@ -96,44 +101,144 @@ class TDPPatch {
   private batteryChangeHook: any;
   private suspendEndHook: any;
   private tdpPatch: any;
-  private applyCount: number = 0;
-  private last_tdp_limit: number = 0;
-  private last_is_tdp_limit_enabled: boolean = false;
+  private profileTogglePatch: any;
+  private nativeTdpPatch?: { unpatch(): void };
+  private transitionTimer?: ReturnType<typeof setTimeout>;
   private last_ac_state: number = 0;
-  private last_active_profile_game_id: string = "769";
+  private last_active_profile_game_id?: string;
+  private last_running_app_id?: string;
+  private last_steam_game_id?: string;
+  private profileChangePending = false;
+  private listening = false;
+  private lastSyncKey?: string;
+  private lastPassiveSyncKey?: string;
   public init(perfStoreClass: any) {
     this.perfStoreClass = perfStoreClass;
     this.perfStore = perfStoreClass.Get();
+    this.last_running_app_id = String(RunningApps.active());
+    this.last_steam_game_id = this.current_game_id;
+    this.last_active_profile_game_id = this.active_profile_game_id;
   }
-  private applyTDP = (wasEnabled?: boolean) => {
-    if (this.perfStore?.msgSettingsPerApp?.is_tdp_limit_enabled) {
-      // console.log(
-      //   `qam applyTDP: ${this.perfStore?.msgSettingsPerApp?.tdp_limit}`
-      // );
-      setCpuTDP(this.perfStore?.msgSettingsPerApp?.tdp_limit);
-    } else if (wasEnabled) {
-      // Unlock once on the disable edge only. While off, leave TDP alone so
-      // Steam or other tools can control it without us rewriting max.
-      setCpuTDPUnlimited();
+
+  private observeProfile(): boolean {
+    const app = String(RunningApps.active());
+    const game = this.current_game_id;
+    const profile = this.active_profile_game_id;
+    const changed = app !== this.last_running_app_id
+      || game !== this.last_steam_game_id
+      || profile !== this.last_active_profile_game_id;
+    this.last_running_app_id = app;
+    this.last_steam_game_id = game;
+    this.last_active_profile_game_id = profile;
+    this.profileChangePending ||= changed;
+    return changed;
+  }
+
+  private static decodeTdpEdit(payload: unknown) {
+    if (typeof payload !== "string" || payload.length > 64) return;
+    try {
+      const bytes = atob(payload);
+      let pos = 0;
+      const read = () => {
+        let value = 0n;
+        for (let i = 0; i < 10 && pos < bytes.length; i++) {
+          const byte = bytes.charCodeAt(pos++);
+          if (i === 9 && byte > 1) break;
+          value |= BigInt(byte & 127) << BigInt(7 * i);
+          if (!(byte & 128)) {
+            if (i > 0 && byte === 0) break; // Reject non-canonical encodings.
+            return value;
+          }
+        }
+        throw new Error("Invalid varint");
+      };
+      // Steam Settings.SetSetting: one SteamOS setting gRPC field.
+      const tag = read();
+      const value = read();
+      if (pos !== bytes.length) return;
+      if (tag === 22002n * 8n && value > 0n && value <= 2147483647n) {
+        return { tdp: Number(value) };
+      }
+      if (tag === 22001n * 8n && (value === 0n || value === 1n)) {
+        return { enabled: value === 1n };
+      }
+    } catch {
+      // Other Steam Settings messages are not TDP edits.
     }
+    return undefined;
+  }
+
+  private applyTDP = () => {
+    if (!this.listening || !Settings.ensureEnable()) return;
+    this.lastSyncKey = undefined;
+    void Backend.applySettings(APPLYTYPE.SET_TDP);
   };
 
+  private applyNativeEdit(edit: NonNullable<ReturnType<typeof TDPPatch.decodeTdpEdit>>) {
+    if (!this.listening || !Settings.ensureEnable()) return;
+    // Steam may report a packed non-Steam shortcut ID while the router
+    // reports only an appid. Do not guess which plugin profile to overwrite.
+    if (Settings.appOverWrite() && String(RunningApps.active()) !== this.current_game_id) return;
+
+    const savedTdp = Settings.appTDP();
+    const savedEnabled = Settings.appTDPEnable();
+    const tdp = edit.tdp ?? savedTdp;
+    const enabled = edit.enabled ?? savedEnabled;
+    if (Settings.appGPUMode() === GPUMODE.AUTO && enabled) {
+      const notificationText = localizationManager.getString(localizeStrEnum.AUTO_FREQ_TDP_NOTIF, {
+        mode: localizationManager.getString(localizeStrEnum.AUTO_FREQ),
+      });
+      SteamUtils.simpleToast(notificationText, 3000);
+      this.setTDPEanble(false);
+      return;
+    }
+    // This is an outgoing, single-field edit, not the switch's inbound
+    // settings snapshot. Save it immediately, even during a transition.
+    if (tdp === savedTdp && enabled === savedEnabled) return;
+    Settings.saveTDPFromQAM(tdp, enabled);
+    this.applyTDP();
+  }
+
+  private patchNativeTdpEdits(target: any) {
+    if (typeof target?.SetSetting !== "function") return;
+    try {
+      this.nativeTdpPatch = afterPatch(target, "SetSetting", ([payload]: unknown[], ret: unknown) => {
+        try {
+          const edit = TDPPatch.decodeTdpEdit(payload);
+          if (edit) this.applyNativeEdit(edit);
+        } catch (e) {
+          console.warn("PowerControl: Steam TDP edit was not mirrored", e);
+        }
+        return ret;
+      });
+    } catch (e) {
+      console.warn("PowerControl: native TDP edit hook unavailable", e);
+    }
+  }
+
   public setTDP(tdp: number) {
-    if (
-      this.perfStore?.msgSettingsPerApp?.tdp_limit &&
-      this.perfStore.msgSettingsPerApp.tdp_limit !== tdp
-    ) {
-      this.perfStore.msgSettingsPerApp.tdp_limit = tdp;
+    const settings = this.perfStore?.msgSettingsPerApp;
+    if (settings && typeof settings.tdp_limit === "number" && tdp > 0) {
+      if (settings.tdp_limit !== tdp) settings.tdp_limit = tdp;
     }
   }
 
   public setTDPEanble(isEnable: boolean) {
-    if (
-      this.perfStore?.msgSettingsPerApp &&
-      this.perfStore.msgSettingsPerApp.is_tdp_limit_enabled !== isEnable
-    ) {
-      this.perfStore.msgSettingsPerApp.is_tdp_limit_enabled = isEnable;
+    const settings = this.perfStore?.msgSettingsPerApp;
+    if (settings && typeof settings.is_tdp_limit_enabled === "boolean") {
+      if (settings.is_tdp_limit_enabled !== isEnable) settings.is_tdp_limit_enabled = isEnable;
     }
+  }
+
+  public syncTDP(tdp: number | undefined, enabled: boolean) {
+    const key = JSON.stringify([String(RunningApps.active()), this.current_game_id,
+      this.active_profile_game_id, tdp, enabled]);
+    if (this.lastSyncKey === key) return;
+    const settings = this.perfStore?.msgSettingsPerApp;
+    if (typeof settings?.is_tdp_limit_enabled !== "boolean") return;
+    this.lastSyncKey = key;
+    if (tdp !== undefined) this.setTDP(tdp);
+    this.setTDPEanble(enabled);
   }
 
   public setTDPRange(min?: number, max?: number) {
@@ -153,18 +258,21 @@ class TDPPatch {
     }
   }
 
-  private get active_profile_game_id() {
-    return this.perfStore?.m_msgState?.active_profile_game_id;
+  private get active_profile_game_id(): string | undefined {
+    const id = this.perfStore?.m_msgState?.active_profile_game_id;
+    return id == null ? undefined : String(id);
   }
 
   private set active_profile_game_id(game_id: string) {
-    if (this.perfStore.m_msgState.active_profile_game_id !== game_id) {
-      this.perfStore.m_msgState.active_profile_game_id = game_id;
+    const state = this.perfStore?.m_msgState;
+    if (state && this.active_profile_game_id !== game_id) {
+      this.last_active_profile_game_id = game_id;
+      state.active_profile_game_id = game_id;
     }
   }
 
   private get current_game_id() {
-    return this.perfStore.m_msgState.current_game_id ?? "769";
+    return String(this.perfStore?.m_msgState?.current_game_id ?? "769");
   }
 
   public togglePreferAppProfile(isEnable: boolean) {
@@ -194,20 +302,12 @@ class TDPPatch {
         "Get",
         (_: any[], ret: any) => {
           try {
-            // if (Backend.data.HasTDPMax()) {
-            //   this.perfStore.msgLimits.tdp_limit_max = Backend.data.getTDPMax();
-            // } else {
-            //   console.error("未获取到tdp最大值,结束修补");
-            //   patchCallBack(false);
-            // }
-            this.perfStore.msgLimits.tdp_limit_max = Settings.getTDPMax();
-            this.perfStore.msgLimits.tdp_limit_min = Settings.getTDPMin();
-
-            if (Settings.appEnableCustomTDPRange()) {
-              this.setTDPRange(Settings.getTDPMin(), Settings.getTDPMax());
+            const limits = this.perfStore?.msgLimits;
+            if (typeof limits?.tdp_limit_max === "number") {
+              limits.tdp_limit_max = Settings.getTDPMax();
             }
-            if (Settings.appTDPEnable()) {
-              this.setTDPEanble(Settings.appTDPEnable());
+            if (typeof limits?.tdp_limit_min === "number") {
+              limits.tdp_limit_min = Settings.getTDPMin();
             }
           } catch (e) {
             console.error(`tdp 范围修补失败: ${e}`);
@@ -226,82 +326,55 @@ class TDPPatch {
       //挂起恢复时修改一次TDP
       this.suspendEndHook = SteamUtils.RegisterForOnResumeFromSuspend(_applyTDP);
 
-      //状态改变时tdp发生变化，则应用一次tdp
-      this.stateChangeHook = SteamClient.System.Perf.RegisterForStateChanges(
-        () => {
-          this.applyCount++;
-          setTimeout(() => {
-            this.applyCount--;
-            if (this.applyCount) {
-              return;
+      if (typeof this.perfStoreClass.prototype?.SetGameSpecificProfileEnabled === "function") {
+        this.profileTogglePatch = afterPatch(this.perfStoreClass.prototype,
+          "SetGameSpecificProfileEnabled", ([enabled]: unknown[], ret: unknown) => {
+            if (typeof enabled === "boolean" && Settings.ensureEnable() &&
+                String(RunningApps.active()) === this.current_game_id &&
+                Settings.appOverWrite() !== enabled) {
+              Settings.ensureApp();
+              Settings.saveOverWrite(enabled);
+              this.profileChangePending = true;
             }
-            //开关状态发生改变
-            if (
-              this.last_is_tdp_limit_enabled !=
-              this.perfStore?.msgSettingsPerApp?.is_tdp_limit_enabled ||
-              this.last_tdp_limit !=
-              this.perfStore?.msgSettingsPerApp?.tdp_limit
-            ) {
-              console.log(
-                `QAM tdp limit change: ${this.last_tdp_limit} -> ${this.perfStore?.msgSettingsPerApp?.tdp_limit}`
-              );
-              console.log(
-                `QAM tdp limit enable change: ${this.last_is_tdp_limit_enabled} -> ${this.perfStore?.msgSettingsPerApp?.is_tdp_limit_enabled}`
-              );
+            return ret;
+          });
+      }
 
-              if (
-                Settings.appGPUMode() === GPUMODE.AUTO &&
-                this.perfStore?.msgSettingsPerApp?.is_tdp_limit_enabled === true
-              ) {
-                console.error(
-                  "While GPU mode is AUTO, TDP limit must be disabled"
-                );
-
-                const notificationText = `${localizationManager.getString(
-                  localizeStrEnum.AUTO_FREQ_TDP_NOTIF,
-                  {
-                    mode: localizationManager.getString(
-                      localizeStrEnum.AUTO_FREQ
-                    ),
-                  }
-                )}`;
-                SteamUtils.simpleToast(notificationText, 3000);
-
-                this.perfStore.msgSettingsPerApp.is_tdp_limit_enabled = false;
-              } else if (this.last_tdp_limit != 0) {
-                // console.log("saveTDP from qam listener");
-                Settings.saveTDPFromQAM(
-                  this.perfStore?.msgSettingsPerApp?.tdp_limit ?? 15,
-                  this.perfStore?.msgSettingsPerApp?.is_tdp_limit_enabled
-                );
-              }
-
-              const wasEnabled = this.last_is_tdp_limit_enabled;
-              this.last_is_tdp_limit_enabled =
-                this.perfStore?.msgSettingsPerApp?.is_tdp_limit_enabled;
-              this.last_tdp_limit =
-                this.perfStore?.msgSettingsPerApp?.tdp_limit;
-
-              this.applyTDP(wasEnabled);
-            }
-
-            // 使用按游戏设置的配置文件开关，变化时应用设置到插件的开关上
-            if (
-              this.active_profile_game_id !== this.last_active_profile_game_id
-            ) {
-              this.last_active_profile_game_id = this.active_profile_game_id;
-              // console.log(`QtoP.0 >>>>`);
-              if (this.active_profile_game_id === "769") {
-                // console.log(`QtoP.1 >>>> setOverWrite false from qam listener`);
-                Settings.saveOverWrite(false);
-              } else {
-                // console.log(`QtoP.1 >>>> setOverWrite true from qam listener`);
-                Settings.saveOverWrite(true);
-              }
-            }
-          }, 500);
-        }
-      );
+      this.listening = true;
+      this.patchNativeTdpEdits((SteamClient as any).Settings);
+      this.stateChangeHook = SteamClient.System.Perf.RegisterForStateChanges(() => {
+        if (!this.listening) return;
+        this.observeProfile();
+        if (this.transitionTimer !== undefined) clearTimeout(this.transitionTimer);
+        this.transitionTimer = setTimeout(() => {
+          this.transitionTimer = undefined;
+          if (!this.listening || !Settings.ensureEnable()) return;
+          this.observeProfile();
+          const steam = this.perfStore?.msgSettingsPerApp;
+          const pending = this.profileChangePending;
+          this.profileChangePending = false;
+          if (typeof steam?.is_tdp_limit_enabled !== "boolean") return;
+          const tdp = Settings.appTDP();
+          const enabled = Settings.appTDPEnable();
+          const mismatch = steam.is_tdp_limit_enabled !== enabled ||
+            (enabled && typeof steam.tdp_limit === "number" &&
+             steam.tdp_limit > 0 && steam.tdp_limit !== tdp);
+          const key = mismatch ? JSON.stringify([
+            this.last_running_app_id, this.last_steam_game_id,
+            this.last_active_profile_game_id, tdp, enabled,
+            steam.tdp_limit, steam.is_tdp_limit_enabled,
+          ]) : undefined;
+          const repeated = key === this.lastPassiveSyncKey;
+          this.lastPassiveSyncKey = key;
+          // A client without an explicit edit hook may still expose a native
+          // slider we do not understand. Do not fight it on same-profile changes.
+          if (pending || (this.nativeTdpPatch && mismatch && !repeated)) {
+            // Never persist an inbound snapshot, even when its app/profile IDs
+            // have already settled. Steam can deliver the TDP refresh later.
+            this.applyTDP();
+          }
+        }, 500);
+      });
 
       //某些机型充电状态改变时tdp会重置，应用一次tdp
       this.batteryChangeHook =
@@ -333,10 +406,15 @@ class TDPPatch {
   }
 
   public unpatch() {
+    this.listening = false;
+    if (this.transitionTimer !== undefined) clearTimeout(this.transitionTimer);
+    this.nativeTdpPatch?.unpatch();
+    this.nativeTdpPatch = undefined;
     this.stateChangeHook?.unregister();
     this.suspendEndHook?.unregister();
     this.batteryChangeHook?.unregister();
     this.tdpPatch?.unpatch();
+    this.profileTogglePatch?.unpatch();
   }
 }
 

@@ -745,7 +745,7 @@ export class Backend {
     if (!tdpEnable) {
       // Keep Steam QAM in sync so it does not re-apply the previous cap on
       // game launch / state changes after the plugin limit is turned off.
-      QAMPatch.setTDPEanble(false);
+      QAMPatch.syncTDP(undefined, false);
       // Unlock once on disable. While off, do not keep writing max TDP — that
       // would fight Steam or other TDP tools that should own the value.
       if (tdpEnable !== Backend.lastTDPEnable) {
@@ -756,7 +756,7 @@ export class Backend {
       return;
     }
 
-    QAMPatch.setTDPEanble(true);
+    QAMPatch.syncTDP(_tdp, true);
     Logger.info(`applyTDP: ${_tdp}`);
     await setCpuTDP(_tdp);
     Backend.lastTDPEnable = tdpEnable;
