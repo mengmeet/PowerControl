@@ -14,12 +14,19 @@ const steamSource = read("../src/util/steamClient.ts");
 const enumStart = steamSource.indexOf("export enum EACState");
 const enumEnd = steamSource.indexOf("export enum EBatteryState", enumStart);
 assert.ok(enumStart >= 0 && enumEnd > enumStart);
-const acStates = vm.runInNewContext(
-  stripTypeScriptTypes(
-    steamSource.slice(enumStart, enumEnd).replace("export enum", "enum"),
-    { mode: "transform" },
-  ) + "\nEACState;",
+// The CI Node runtime only strips types; it does not transform TS enums.
+const enumBody = steamSource.slice(enumStart, enumEnd).match(/EACState\s*\{([^}]+)\}/);
+assert.ok(enumBody);
+const acStates = Object.fromEntries(
+  enumBody[1].split(",").map((entry) => entry.trim()).filter(Boolean).map((entry) => {
+    const member = /^([A-Za-z][A-Za-z0-9_]*)\s*=\s*(\d+)$/.exec(entry);
+    assert.ok(member, `Unexpected EACState member: ${entry}`);
+    return [member[1], Number(member[2])];
+  }),
 );
+for (const name of ["Unknown", "Disconnected", "Connected", "ConnectedSlow"]) {
+  assert.ok(Number.isInteger(acStates[name]), `Missing EACState.${name}`);
+}
 const compiledSettings = stripTypeScriptTypes(
   "class Settings {\n" + source.slice(methodStart, methodEnd) + "\n}\nSettings;",
 );
