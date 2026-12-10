@@ -96,7 +96,7 @@ class AsusDevice(FirmwareAttributeDevice):
             # Call parent's _do_set_tdp which will continue the fallback chain
             super()._do_set_tdp(tdp)
 
-    def _set_tdp_unlimited_auto(self) -> None:
+    def _set_tdp_unlimited_auto(self) -> bool:
         """Clear TDP cap using the same interface that applied the limit.
 
         Legacy ASUS WMI can set TDP via ppt_* files, but the parent unlimited
@@ -105,12 +105,10 @@ class AsusDevice(FirmwareAttributeDevice):
         """
         logger.info("AsusDevice Setting TDP unlimited")
         if self.supports_attribute_tdp():
-            super()._set_tdp_unlimited_auto()
-        elif self.supports_wmi_tdp():
-            if not self._set_tdp_unlimited_via_asus_wmi():
-                super()._set_tdp_unlimited_auto()
-        else:
-            super()._set_tdp_unlimited_auto()
+            return super()._set_tdp_unlimited_auto()
+        if self.supports_wmi_tdp() and self._set_tdp_unlimited_via_asus_wmi():
+            return True
+        return super()._set_tdp_unlimited_auto()
 
     def _set_stapm(self, stapm: int) -> None:
         logger.debug(f"Setting STAPM to {stapm}")

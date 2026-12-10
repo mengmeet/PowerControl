@@ -448,7 +448,8 @@ export class Settings {
     }
 
     // 根据电源模式返回 id 对应的配置
-    if (ACStateManager.getACState() === EACState.Connected) {
+    const acState = ACStateManager.getACState();
+    if (acState === EACState.Connected || acState === EACState.ConnectedSlow) {
       return this._instance.data.perApp[this.ensureAppID()].acStting;
     } else {
       return this._instance.data.perApp[this.ensureAppID()].batSetting;

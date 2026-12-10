@@ -529,7 +529,7 @@ class PowerStationDevice(PowerDevice):
             logger.error(f"Failed to set unlimited TDP via PowerStation: {e}")
             return False
 
-    def _set_tdp_unlimited_auto(self) -> None:
+    def _set_tdp_unlimited_auto(self) -> bool:
         """
         Set TDP to maximum value (unlimited) using auto fallback chain.
         """
@@ -537,8 +537,8 @@ class PowerStationDevice(PowerDevice):
             return super()._set_tdp_unlimited_auto()
 
         if self._set_tdp_unlimited_via_power_station():
-            return
-        super()._set_tdp_unlimited_auto()
+            return True
+        return super()._set_tdp_unlimited_auto()
 
     def _handle_command_error(self, error: Exception, operation: str) -> None:
         """

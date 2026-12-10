@@ -58,7 +58,7 @@ export const setSmt = callable<[boolean], void>("set_smt");
 export const setCpuOnline = callable<[number], void>("set_cpuOnline");
 export const setCpuBoost = callable<[boolean], void>("set_cpuBoost");
 export const setCpuTDP = callable<[number], void>("set_cpuTDP");
-export const setCpuTDPUnlimited = callable<[], void>("set_cpuTDP_unlimited");
+export const setCpuTDPUnlimited = callable<[], boolean>("set_cpuTDP_unlimited");
 export const setGpuFreq = callable<[number], void>("set_gpuFreq");
 export const setGpuFreqRange = callable<[number, number], void>("set_gpuFreqRange");
 export const setGpuAuto = callable<[boolean], void>("set_gpuAuto");
@@ -494,6 +494,7 @@ export class Backend {
   public static data: BackendData & ProxyMethods<typeof BackendData.DEFAULTS>;
   private static lastEnable: boolean = false;
   private static lastTDPEnable: boolean = false;
+  private static tdpWriteQueue: Promise<void> = Promise.resolve();
   private static lastGPUMode: GPUMODE = GPUMODE.NOLIMIT;
 
   public static async init() {
@@ -719,7 +720,20 @@ export class Backend {
     }
   }
 
-  private static async handleTDP(): Promise<void> {
+  private static handleTDP(): Promise<void> {
+    // Concurrent callers must not clear the same limit twice or let an older
+    // clear finish after a newer limit write. Read the profile when the turn
+    // actually runs, not when the request is queued.
+    const write = Backend.tdpWriteQueue.then(async () => {
+      if (Settings.ensureEnable()) {
+        await Backend.applyCurrentTDP();
+      }
+    });
+    Backend.tdpWriteQueue = write.catch(() => {});
+    return write;
+  }
+
+  private static async applyCurrentTDP(): Promise<void> {
     const enableCustomTDPRange = Settings.appEnableCustomTDPRange();
     const customTDPRangeMax = Settings.appCustomTDPRangeMax();
     const customTDPRangeMin = Settings.appCustomTDPRangeMin();
@@ -746,11 +760,14 @@ export class Backend {
       // Keep Steam QAM in sync so it does not re-apply the previous cap on
       // game launch / state changes after the plugin limit is turned off.
       QAMPatch.syncTDP(undefined, false);
-      // Unlock once on disable. While off, do not keep writing max TDP — that
-      // would fight Steam or other TDP tools that should own the value.
+      // Unlock on disable, retrying only while the previous clear failed.
+      // Once off, do not keep writing max TDP and fight other TDP tools.
       if (tdpEnable !== Backend.lastTDPEnable) {
         Logger.info(`tdpEnable is false, applyTDPUnlimited`);
-        await setCpuTDPUnlimited();
+        if (!(await setCpuTDPUnlimited())) {
+          Logger.warn("TDP limit clear failed; retry on the next settings apply");
+          return;
+        }
       }
       Backend.lastTDPEnable = tdpEnable;
       return;

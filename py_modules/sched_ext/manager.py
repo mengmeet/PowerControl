@@ -3,6 +3,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from copy import deepcopy
 
 from config import logger
 from utils import get_env
@@ -42,6 +43,7 @@ class SchedExtManager:
     def __init__(self):
         self._current_scheduler_pid = None
         self._current_scheduler_name = None
+        self._scx_loader_restart_pending = False
 
     def get_current_scheduler_name(self) -> str:
         """获取当前调度器名称"""
@@ -400,6 +402,7 @@ class SchedExtManager:
             value (str): Scheduler name, such as "none", "scx_userspace", "scx_cfs", "scx_simple"
             param (str, optional): Scheduler parameters, default empty string
         """
+        temp_path = None
         try:
             # Try to import toml library, if not available use simple text replacement
             try:
@@ -432,7 +435,8 @@ class SchedExtManager:
                 config_file = "/etc/scx_loader.toml"
 
             # Read original configuration or create new configuration
-            if os.path.exists(config_file):
+            config_exists = os.path.exists(config_file)
+            if config_exists:
                 if has_toml:
                     with open(config_file, "rb") as f:
                         try:
@@ -448,6 +452,8 @@ class SchedExtManager:
                     config = {}
                 else:
                     config_content = ""
+
+            original_config = deepcopy(config) if has_toml else config_content
 
             # Create temporary file
             with tempfile.NamedTemporaryFile(
@@ -487,8 +493,9 @@ class SchedExtManager:
                         if "default_sched" in config:
                             del config["default_sched"]
 
-                    # Write modified configuration
-                    tomli_w.dump(config, temp_file)
+                    config_changed = not config_exists or config != original_config
+                    if config_changed:
+                        tomli_w.dump(config, temp_file)
                 else:
                     # Use simple text replacement
                     if value:
@@ -569,35 +576,45 @@ class SchedExtManager:
                                 config_content,
                             )
 
-                    # Write modified configuration
-                    temp_file.write(config_content)
+                    config_changed = (
+                        not config_exists or config_content != original_config
+                    )
+                    if config_changed:
+                        temp_file.write(config_content)
 
-            # Use sudo to copy temporary file to configuration file
-            cmd = ["sudo", "mkdir", "-p", os.path.dirname(config_file)]
-            subprocess.run(cmd, check=True, env=get_env())
-
-            cmd = ["sudo", "cp", temp_path, config_file]
-            subprocess.run(cmd, check=True, env=get_env())
-
-            # Delete temporary file
-            os.unlink(temp_path)
-
-            # Restart scx_loader service, only use systemctl
-            service_name = "scx_loader"
-            try:
-                cmd = ["systemctl", "restart", f"{service_name}.service"]
+            if config_changed:
+                # Remember that the running service may not have loaded the new
+                # settings until restart succeeds, even if the next call sees
+                # the same file contents.
+                self._scx_loader_restart_pending = True
+                cmd = ["sudo", "mkdir", "-p", os.path.dirname(config_file)]
                 subprocess.run(cmd, check=True, env=get_env())
-                logger.info(f"Restarted {service_name} service with systemd")
-            except subprocess.CalledProcessError as e:
-                logger.error(f"Failed to restart {service_name} service: {e}")
-                logger.warning(
-                    "Could not restart scx_loader service, scheduler may not be applied"
-                )
+                cmd = ["sudo", "cp", temp_path, config_file]
+                subprocess.run(cmd, check=True, env=get_env())
+            elif (
+                not self._scx_loader_restart_pending
+                and self._is_scx_loader_service_active()
+            ):
+                logger.debug("scx_loader configuration unchanged and service active")
+                return
+
+            self._scx_loader_restart_pending = True
+            subprocess.run(
+                ["systemctl", "restart", "scx_loader.service"], check=True, env=get_env()
+            )
+            self._scx_loader_restart_pending = False
+            logger.info("Restarted scx_loader service with systemd")
 
         except Exception as e:
             logger.error(
                 f"Error setting sched_ext scheduler via service: {e}", exc_info=True
             )
+        finally:
+            if temp_path is not None:
+                try:
+                    os.unlink(temp_path)
+                except OSError as e:
+                    logger.warning(f"Could not remove temporary scx_loader config: {e}")
 
     def get_current_scheduler_from_config(self) -> str:
         """从 scx_loader 配置文件读取当前调度器"""

@@ -223,12 +223,12 @@ class FirmwareAttributeDevice(PowerStationDevice):
             self._mark_attribute_unavailable(str(e))
             return False
 
-    def _set_tdp_unlimited_auto(self) -> None:
+    def _set_tdp_unlimited_auto(self) -> bool:
         logger.info("Setting TDP unlimited")
         if not self.supports_attribute_tdp():
             return super()._set_tdp_unlimited_auto()
         if self._set_tdp_unlimited_via_fa():
-            return
+            return True
         logger.info("Attribute unlimited failed, fallback to parent")
         return super()._set_tdp_unlimited_auto()
 

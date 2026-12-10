@@ -185,8 +185,7 @@ class PowerDevice(IDevice):
 
         pref = get_preference()
         if pref == AUTO or not preference_is_usable(self, pref):
-            self._set_tdp_unlimited_auto()
-            return True
+            return self._set_tdp_unlimited_auto()
         return apply_set_tdp_unlimited(self, pref)
 
     def _set_tdp_unlimited_via_cpu(self) -> bool:
@@ -199,8 +198,8 @@ class PowerDevice(IDevice):
             logger.error(f"Failed to set TDP unlimited via cpu: {e}", exc_info=True)
             return False
 
-    def _set_tdp_unlimited_auto(self) -> None:
-        self._set_tdp_unlimited_via_cpu()
+    def _set_tdp_unlimited_auto(self) -> bool:
+        return self._set_tdp_unlimited_via_cpu()
 
     def _get_power_info_via_cpu(self) -> str:
         if self._cpuManager is None:

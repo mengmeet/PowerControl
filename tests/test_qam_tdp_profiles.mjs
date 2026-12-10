@@ -226,3 +226,108 @@ test("disabled plugin and queued callbacks after unload cannot write", () => {
   assert.deepEqual(h.writes, []);
   assert.deepEqual(h.applied, []);
 });
+
+const backendSource = readFileSync(new URL("../src/util/backend.ts", import.meta.url), "utf8");
+const backendCode = stripTypeScriptTypes(
+  backendSource.slice(backendSource.indexOf("export class Backend {")).replace("export class Backend", "class Backend")
+) + "\nBackend;";
+
+function backendTdpHarness({ enabled = false, native = false, unlockResults = [] } = {}) {
+  const writes = [];
+  const sync = [];
+  const APPLYTYPE = new Proxy({}, { get: (_target, name) => name });
+  const Backend = vm.runInNewContext(backendCode, {
+    APPLYTYPE,
+    GPUMODE: { NOLIMIT: 0 },
+    DEFAULT_TDP_MIN: 3,
+    DEFAULT_TDP_MAX: 30,
+    Settings: {
+      ensureEnable: () => true,
+      appGPUMode: () => 0,
+      appTDPEnable: () => enabled,
+      appEnableNativeTDPSlider: () => native,
+      appEnableCustomTDPRange: () => false,
+      appCustomTDPRangeMax: () => 30,
+      appCustomTDPRangeMin: () => 3,
+      appTDP: () => 15,
+    },
+    Logger: { info() {}, warn() {} },
+    QAMPatch: { syncTDP: (...args) => sync.push(args) },
+    setCpuTDP: async (value) => writes.push(["set", value]),
+    setCpuTDPUnlimited: async () => {
+      writes.push(["clear"]);
+      return unlockResults.shift();
+    },
+    console: { error(error) { assert.fail(error); } },
+  });
+  Backend.data = { getTdpMin: () => 3, getTdpMax: () => 30 };
+  return {
+    writes, sync,
+    settings: (nextEnabled, nextNative = native) => {
+      enabled = nextEnabled;
+      native = nextNative;
+    },
+    apply: () => Backend.applySettings(APPLYTYPE.SET_TDP),
+  };
+}
+
+test("failed TDP clear stays pending and successful clear is not repeated", async () => {
+  const tdp = backendTdpHarness({ unlockResults: [false, true] });
+  tdp.settings(true);
+  await tdp.apply();
+  tdp.settings(false);
+  await tdp.apply();
+  await tdp.apply();
+  await tdp.apply();
+  assert.deepEqual(tdp.writes, [["set", 15], ["clear"], ["clear"]]);
+  assert.deepEqual(tdp.sync, [[15, true], [undefined, false], [undefined, false], [undefined, false]]);
+});
+
+test("starting with a disabled TDP limit does not write hardware max", async () => {
+  const tdp = backendTdpHarness();
+  await tdp.apply();
+  await tdp.apply();
+  assert.deepEqual(tdp.writes, []);
+});
+
+test("native Steam slider remains responsible for TDP even with a clear pending", async () => {
+  const tdp = backendTdpHarness({ enabled: true, unlockResults: [false, true] });
+  tdp.settings(false);
+  await tdp.apply();
+  tdp.settings(false, true);
+  await tdp.apply();
+  assert.deepEqual(tdp.writes, [["clear"]]);
+  assert.deepEqual(tdp.sync, [[undefined, false]]);
+});
+
+test("simultaneous disabled applies share the successful TDP clear", async () => {
+  let finish;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  const tdp = backendTdpHarness({ enabled: true, unlockResults: [pending] });
+  tdp.settings(false);
+  const first = tdp.apply();
+  const second = tdp.apply();
+  await new Promise(setImmediate);
+  const writesWhilePending = [...tdp.writes];
+  finish(true);
+  await Promise.all([first, second]);
+  assert.deepEqual(writesWhilePending, [["clear"]]);
+  assert.deepEqual(tdp.writes, [["clear"]]);
+});
+
+test("re-enabling TDP waits for a pending hardware clear", async () => {
+  let finish;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  const tdp = backendTdpHarness({ enabled: true, unlockResults: [pending] });
+  tdp.settings(false);
+  const clear = tdp.apply();
+  await new Promise(setImmediate);
+  tdp.settings(true);
+  const enable = tdp.apply();
+  await new Promise(setImmediate);
+  const writesWhilePending = [...tdp.writes];
+  finish(true);
+  await Promise.all([clear, enable]);
+  assert.deepEqual(writesWhilePending, [["clear"]]);
+  assert.deepEqual(tdp.writes, [["clear"], ["set", 15]]);
+});
